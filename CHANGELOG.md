@@ -6,6 +6,12 @@ grandes. Cómo publicar una versión: [`PUBLISH.md`](PUBLISH.md).
 
 ## [Sin publicar]
 
+### Corregido
+
+- El selector de modelo de la IA mostraba modelos antiguos. Ahora la lista de Claude también sale de la herramienta
+  instalada (como ya pasaba con Codex), así que los modelos nuevos aparecen solos, y de cada familia se ofrece solo la
+  versión vigente. Si tenías elegida una versión anterior, pasa a la actual de la misma familia.
+
 ## [0.6.0] - 2026-11-26
 
 ### Añadido

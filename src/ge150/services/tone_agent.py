@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -47,6 +48,35 @@ class ModelChoice:
     id: str
     label: str
     efforts: tuple[str, ...] = ()
+
+
+def model_family(model_id: str) -> str:
+    """What stays the same between versions: "claude-opus-5-5" and "opus" -> "opus",
+    "gpt-6.2-sol" -> "gpt-sol"."""
+    words = re.findall(r"[a-z]+", model_id.lower().split("[")[0])
+    return "-".join(w for w in words if w != "claude")
+
+
+def _version(model_id: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", model_id))
+
+
+def newest_per_family(choices: list[ModelChoice]) -> list[ModelChoice]:
+    """Drop the older versions of each family, keeping the order."""
+    best: dict[str, ModelChoice] = {}
+    for choice in choices:
+        family = model_family(choice.id)
+        if family not in best or _version(choice.id) > _version(best[family].id):
+            best[family] = choice
+    return [c for c in choices if best[model_family(c.id)] is c]
+
+
+def current_model(saved: str, choices: list[ModelChoice]) -> str:
+    """The id to select for a remembered one: itself or, when it is no longer offered, the
+    current version of its family; empty (the CLI's default) if there is none."""
+    if any(c.id == saved for c in choices):
+        return saved
+    return next((c.id for c in choices if c.id and model_family(c.id) == model_family(saved)), "")
 
 
 @dataclass
@@ -97,10 +127,13 @@ def stop_all() -> int:
     return len(running)
 
 
-#: Current Claude models (full ids, so the version is the one shown). Claude Code has no
-#: command that lists them; update this list when a new family ships.
-CLAUDE_MODELS = (("claude-fable-5-2", "Fable 5.2"), ("claude-opus-5-5", "Opus 5.5"),
-                 ("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-haiku-5-5", "Haiku 5.5"))
+#: Offered when Claude Code cannot list its models: aliases of the latest version of each
+#: family, so they never go out of date.
+CLAUDE_ALIASES = (("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku"))
+
+#: Asks Claude Code to describe itself (the Agent SDK's handshake); no model is called.
+CLAUDE_INITIALIZE = json.dumps({"type": "control_request", "request_id": "models",
+                                "request": {"subtype": "initialize"}}) + "\n"
 
 
 class Agent:
@@ -152,8 +185,34 @@ class ClaudeAgent(Agent):
 
     @classmethod
     def models(cls) -> list[ModelChoice]:
-        return [ModelChoice(model_id, label, cls.EFFORTS) for model_id, label in
-                (("", "Predeterminado"), *CLAUDE_MODELS)]
+        """The current models of this account, as in Claude Code's ``/model`` menu."""
+        default = ModelChoice("", "Predeterminado", cls.EFFORTS)
+        try:
+            choices = cls._listed()
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError,
+                AttributeError):
+            choices = []
+        return [default, *(choices or [ModelChoice(alias, label, cls.EFFORTS)
+                                       for alias, label in CLAUDE_ALIASES])]
+
+    @classmethod
+    def _listed(cls) -> list[ModelChoice]:
+        result = subprocess.run(
+            [cls.command, "-p", "--input-format", "stream-json", "--output-format",
+             "stream-json", "--verbose", "--tools", "", "--strict-mcp-config",
+             "--setting-sources", ""],
+            input=CLAUDE_INITIALIZE, capture_output=True, text=True, timeout=20, check=False,
+            cwd=_workdir())
+        for line in result.stdout.splitlines():
+            event = json.loads(line)
+            if event.get("type") == "control_response":
+                # "overflow" marks the previous versions, which /model shows apart.
+                return newest_per_family([
+                    ModelChoice(str(model["value"]), str(model["displayName"]),
+                                tuple(model.get("supportedEffortLevels") or ()))
+                    for model in event["response"]["response"]["models"]
+                    if model["value"] != "default" and not model.get("overflow")])
+        return []
 
     def args(self, session: str) -> list[str]:
         config = {"mcpServers": {"ge150": {"command": self.server[0], "args": self.server[1:]}}}
@@ -187,14 +246,15 @@ class CodexAgent(Agent):
 
     @classmethod
     def models(cls) -> list[ModelChoice]:
-        """From ``codex debug models`` (the models this account can use)."""
+        """From ``codex debug models`` (what this account can use), without older versions."""
         try:
             result = subprocess.run([cls.command, "debug", "models"], capture_output=True,
                                     text=True, timeout=20, check=False)
             listed = json.loads(result.stdout)["models"]
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
             return super().models()
-        choices = [ModelChoice("", "Predeterminado", ("low", "medium", "high", "xhigh", "max"))]
+        default = ModelChoice("", "Predeterminado", ("low", "medium", "high", "xhigh", "max"))
+        choices: list[ModelChoice] = []
         for model in listed:
             if model.get("visibility") != "list":
                 continue
@@ -202,7 +262,7 @@ class CodexAgent(Agent):
                             model.get("supported_reasoning_levels") or [])
             choices.append(ModelChoice(str(model["slug"]),
                                        str(model.get("display_name") or model["slug"]), efforts))
-        return choices
+        return [default, *newest_per_family(choices)]
 
     def args(self, session: str, out: Path) -> list[str]:
         config = [f"mcp_servers.ge150.command={json.dumps(self.server[0])}",

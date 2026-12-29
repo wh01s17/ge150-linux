@@ -1,8 +1,9 @@
 """Model and reasoning-effort pills of the AI composer, remembered per provider.
 
 Small rounded buttons inside the message box (like the AgentHub plugin for Obsidian), each
-opening a menu. The model list comes from each CLI (``codex debug models`` runs off the GUI
-thread); the efforts follow the chosen model. Empty values mean "the CLI's own default".
+opening a menu. The model list comes from each CLI (asked off the GUI thread), so it follows
+the models of the day; the efforts follow the chosen model. Empty values mean "the CLI's own
+default".
 """
 
 from __future__ import annotations
@@ -18,7 +19,8 @@ from ge150.ui.icons import icon
 from ge150.ui.theme import ACCENT
 
 EFFORT_LABELS = {"": "Predeterminado", "low": "Bajo", "medium": "Medio", "high": "Alto",
-                 "xhigh": "Muy alto", "max": "Máximo", "ultra": "Ultra"}
+                 "xhigh": "Muy alto", "max": "Máximo", "ultra": "Ultra",
+                 "persistent": "Persistente"}
 
 
 class _Loaded(QObject):
@@ -83,7 +85,7 @@ class AgentOptions(QWidget):
         self.effort = Pill("gauge", "Esfuerzo de razonamiento: más alto piensa más y tarda más")
         layout.addWidget(self.model)
         layout.addWidget(self.effort)
-        self.model.changed.connect(lambda _: self._model_changed())
+        self.model.changed.connect(lambda _: self._model_picked())
         self.effort.changed.connect(lambda _: self._remember())
 
     def set_provider(self, key: str) -> None:
@@ -114,15 +116,21 @@ class AgentOptions(QWidget):
             self._fill(key)
 
     def _fill(self, key: str) -> None:
+        # Only a pick is remembered: a list that failed to load must not erase the choice.
+        choices = self.choices[key]
         saved = str(self.settings.value(f"ai/{key}/model", ""))
-        self.model.set_choices([(c.id, c.label) for c in self.choices[key]], saved)
-        self._model_changed()
+        self.model.set_choices([(c.id, c.label) for c in choices],
+                               tone_agent.current_model(saved, choices))
+        self._show_efforts()
 
-    def _model_changed(self) -> None:
+    def _model_picked(self) -> None:
+        self._show_efforts()
+        self._remember()
+
+    def _show_efforts(self) -> None:
         choices = self.choices.get(self.provider, [])
         current = next((c for c in choices if c.id == self.model.value), None)
         self._fill_efforts(current.efforts if current else ())
-        self._remember()
 
     def _fill_efforts(self, efforts: tuple[str, ...]) -> None:
         saved = str(self.settings.value(f"ai/{self.provider}/effort", ""))

@@ -89,22 +89,63 @@ def test_model_and_effort_reach_both_clis(tmp_path: Path) -> None:
     assert "--effort" not in tone_agent.ClaudeAgent(server=["x"]).args("")
 
 
+def fake_cli(monkeypatch: pytest.MonkeyPatch, stdout: str) -> None:
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 0, stdout, "")
+
+    monkeypatch.setattr(tone_agent.subprocess, "run", run)
+
+
 def test_codex_models_come_from_the_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     listed = {"models": [
         {"slug": "gpt-a", "display_name": "GPT A", "visibility": "list",
          "supported_reasoning_levels": [{"effort": "low"}, {"effort": "ultra"}]},
         {"slug": "hidden", "display_name": "H", "visibility": "hide"}]}
 
-    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess([], 0, json.dumps(listed), "")
-
-    monkeypatch.setattr(tone_agent.subprocess, "run", run)
+    fake_cli(monkeypatch, json.dumps(listed))
     choices = tone_agent.CodexAgent.models()
     assert [c.id for c in choices] == ["", "gpt-a"]
     assert choices[1].efforts == ("low", "ultra")
-    claude = tone_agent.ClaudeAgent.models()
-    assert [c.label for c in claude][:3] == ["Predeterminado", "Fable 5.2", "Opus 5.5"]
-    assert claude[2].id == "claude-opus-5-5"
+
+
+def test_codex_offers_only_the_newest_of_each_family(monkeypatch: pytest.MonkeyPatch) -> None:
+    slugs = ("gpt-6.10-astra", "gpt-6.9-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-5.6-sol")
+    fake_cli(monkeypatch, json.dumps(
+        {"models": [{"slug": slug, "visibility": "list"} for slug in slugs]}))
+    assert [c.id for c in tone_agent.CodexAgent.models()] == [
+        "", "gpt-6.10-astra", "gpt-6.2-sol", "gpt-6-luna"]
+
+
+def test_claude_models_come_from_the_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    models = [{"value": "default", "displayName": "Default (recommended)"},
+              {"value": "opus", "displayName": "Opus 9", "supportedEffortLevels": ["low", "max"]},
+              {"value": "haiku", "displayName": "Haiku 9"},
+              {"value": "claude-opus-8", "displayName": "Opus 8", "overflow": True}]
+    fake_cli(monkeypatch, "\n".join([
+        json.dumps({"type": "system"}),
+        json.dumps({"type": "control_response",
+                    "response": {"subtype": "success", "response": {"models": models}}})]))
+    choices = tone_agent.ClaudeAgent.models()
+    assert [(c.id, c.label) for c in choices] == [
+        ("", "Predeterminado"), ("opus", "Opus 9"), ("haiku", "Haiku 9")]
+    assert choices[1].efforts == ("low", "max") and choices[2].efforts == ()
+
+
+@pytest.mark.parametrize("stdout", ["", "error: unknown option", "[]",
+                                    '{"type": "control_response", "response": {}}'])
+def test_claude_falls_back_to_the_aliases(monkeypatch: pytest.MonkeyPatch, stdout: str) -> None:
+    fake_cli(monkeypatch, stdout)
+    assert [c.id for c in tone_agent.ClaudeAgent.models()] == [
+        "", "fable", "opus", "sonnet", "haiku"]
+
+
+def test_a_remembered_model_moves_to_its_current_version() -> None:
+    choices = [tone_agent.ModelChoice(i, i) for i in ("", "opus", "haiku", "gpt-6.2-sol")]
+    assert tone_agent.current_model("claude-haiku-4-5-20251001", choices) == "haiku"
+    assert tone_agent.current_model("gpt-6-sol", choices) == "gpt-6.2-sol"
+    assert tone_agent.current_model("opus", choices) == "opus"
+    assert tone_agent.current_model("gone-1", choices) == ""
+    assert tone_agent.current_model("", choices) == ""
 
 
 def test_tone3000_cabs_switch_reaches_both_clis(tmp_path: Path) -> None:
